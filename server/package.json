@@ -10,7 +10,7 @@
     "start": "node dist/server.js",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "npm run build && node --test \"tests/**/*.test.mjs\""
   },
   "dependencies": {
     "better-auth": "^1.7.31",

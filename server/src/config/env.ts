@@ -117,14 +117,19 @@ export function getEnv(): EnvConfig {
     );
   }
 
+  // Origins/base URLs must match exactly in CORS and Better Auth
+  // trustedOrigins — a trailing slash would silently break both.
+  const normalizeBaseUrl = (value: string): string =>
+    value.replace(/\/+$/, "");
+
   cachedEnv = {
     nodeEnv,
     port,
     mongodbUri: mongodbUri as string,
     databaseName,
     betterAuthSecret: betterAuthSecret as string,
-    betterAuthUrl: betterAuthUrl as string,
-    clientUrl: clientUrl as string,
+    betterAuthUrl: normalizeBaseUrl(betterAuthUrl as string),
+    clientUrl: normalizeBaseUrl(clientUrl as string),
   };
 
   return cachedEnv;

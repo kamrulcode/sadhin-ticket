@@ -307,7 +307,7 @@ Degraded (database unreachable) — HTTP `503`, verified live in Phase 03:
 }
 ```
 
-The health check pings MongoDB with a short timeout and never reports `healthy`/`connected` when the ping fails. Unknown `/api/*` routes return the JSON 404 envelope `{ success: false, message: "API route not found.", data: null }`, and all thrown errors pass through the central error handler (expected `ApiError`s keep their status/message; unexpected errors return only a generic 500 message — malformed-JSON handling was verified live).
+The health check pings MongoDB with a short timeout and never reports `healthy`/`connected` when the ping fails. Unknown `/api/*` routes return the JSON 404 envelope `{ success: false, message: "API route not found.", data: null }`, and all thrown errors pass through the central error handler (expected `ApiError`s keep their status/message; malformed JSON bodies return `400 { success: false, message: "Request body contains malformed JSON.", data: null }` — corrected in the final review, Section 18; unexpected errors return only a generic 500 message). No response exposes stack traces, env values, or the offending request body.
 
 ---
 
@@ -372,7 +372,63 @@ Verification was performed on this machine (Node `v24.19.0`, npm `12.2.0`, Windo
 | 3.6 | MongoDB connection infrastructure: centralized native-driver client, env-based config, graceful shutdown, transaction helper; replica-set requirement documented | **PASS** for code/config/degraded behavior; **NOT VERIFIED** for live connection and live transactions (no MongoDB available/runnable on this machine — Section 7) |
 | 3.7 | Better Auth: server instance (MongoDB adapter, secret/baseURL/trustedOrigins from env), Express 5 handler mount before JSON parser, CORS credentials, client SDK, session-resolution service, role types/guards | **PASS** for configuration, typecheck, build, and unavailable-mode runtime response; **NOT VERIFIED** for DB-backed sign-in/session flows (requires reachable MongoDB — PD-01) |
 | 3.8 | Development scripts for both apps (dev/build/start/lint/typecheck), run independently | **PASS** — every listed script executed successfully during verification |
-| 3.9 | `GET /api/health` (healthy/degraded semantics, no secrets), JSON 404 for unknown API routes, central error handling | **PASS** for degraded health (503, exact verified body), 404, and malformed-JSON 500; healthy-200 body is implemented and shape-identical but **NOT VERIFIED live** (needs the missing MongoDB) |
+| 3.9 | `GET /api/health` (healthy/degraded semantics, no secrets), JSON 404 for unknown API routes, central error handling | **PASS** for degraded health (503, exact verified body), 404, and malformed-JSON handling (**400** since the final review, Section 18 — covered by automated tests, 7/7 pass); healthy-200 body is implemented and shape-identical but **NOT VERIFIED live** (needs the missing MongoDB) |
 | 3.10 | This setup documentation + root `README.md`; docs describe the actual implementation | **PASS** |
 
 **Not started (by instruction):** booking/seat-inventory/payment business logic, auth/counter/admin UIs, database collections beyond Better Auth's library-owned ones, Phase 04. All Phase 03 changes are uncommitted pending owner review.
+
+---
+
+## 18. Phase 03 Final Review & Correction (19 December 2026)
+
+A dedicated review pass over the implemented Phase 03 code. Corrections below are implemented and re-verified; infrastructure items that still cannot be exercised on this machine are listed honestly as unverified.
+
+### 18.1 Corrections made
+
+| # | Correction | Detail |
+|---|---|---|
+| C-01 | **Malformed JSON now returns HTTP 400** | `error-handler.ts` detects body-parser parse failures specifically (`SyntaxError` with `entity.parse.failed` type and/or parser `body` property) and returns `400 { success: false, message: "Request body contains malformed JSON.", data: null }`. The offending body is never echoed or logged. Unrelated internal errors still return generic 500 (unit-tested, including a plain `SyntaxError` without parser markers, which stays 500 — errors are not blanket-converted to 400). |
+| C-02 | **Automated tests added (zero new dependencies)** | `server/tests/error-handling.test.mjs` on Node's built-in test runner; `npm test` builds then runs it. 7 tests: malformed-JSON 400 (unit + HTTP), generic-error 500 without detail leakage, plain-SyntaxError stays 500, `ApiError` pass-through, JSON 404, degraded health 503. **7/7 pass.** |
+| C-03 | **`client/.env.example` was untrackable — fixed** | The create-next-app nested `client/.gitignore` (`.env*`) sits deeper than the root `.gitignore`, so its pattern won over the root `!.env.example` exception and the file could not be committed normally. Added `!.env.example` to `client/.gitignore`; verified `client/.env.example` is now trackable (shows as a new untracked file) while `client/.env.local` remains ignored. Include it in the next commit. |
+| C-04 | **Example secret blanked** | `server/.env.example` previously contained a ready-to-use 32+ character placeholder string — a known value anyone could deploy with. `BETTER_AUTH_SECRET=` is now intentionally empty with generate-it-locally instructions; startup validation rejects empty/short values with a clear error. |
+| C-05 | **Base-URL trailing-slash normalization** | `env.ts` strips trailing slashes from `CLIENT_URL`/`BETTER_AUTH_URL` (exact-origin matching for CORS and `trustedOrigins` would otherwise silently fail on `http://localhost:3000/`); `api-client.ts` and `auth-client.ts` do the same for `NEXT_PUBLIC_API_URL`. |
+
+### 18.2 Environment security verification (Task 2)
+
+Verified by exit-code checks (no secret values printed anywhere in this review):
+
+- `server/.env` and `client/.env.local` are git-ignored and absent from the tracked file list; `git status` shows them only under `--ignored`.
+- `server/.env.example`, `client/.env.example` (after C-03), and root `.env.example` are trackable and contain placeholders only (the server secret example is now empty, C-04; the MongoDB example is a credential-free localhost string plus a commented `<username>:<password>` shape).
+- Scans of `server/src`, `client/src`, and `docs/` found no hard-coded secret assignments or credential-bearing connection strings.
+- The local `server/.env` contains a development-only generated secret (present, ≥32 chars) and a localhost credential-free MongoDB URI. **That local secret is not for production** — any shared/deployment environment must generate its own (PD-02/Section 15).
+
+### 18.3 MongoDB readiness (Task 3)
+
+- **Required topology:** multi-document transactions require a **replica set** (single-node replica set for local dev is sufficient), a sharded cluster, or Atlas with transactions enabled. A standalone `mongod` rejects `startTransaction` — deployment choice remains PD-01.
+- **How transactions run** (`src/db/transaction.ts`): `withTransaction(fn)` obtains a session from the shared client, calls `startTransaction()`, awaits `fn(session)`, then `commitTransaction()`; any error (including from `fn`) triggers `abortTransaction()` (best-effort) and rethrows; the session is always ended in `finally`. Phase 02 multi-seat operations must run all of their writes inside this helper.
+- **Rollback behavior:** abort discards every write made with that session in the transaction, giving the all-or-nothing guarantee; callers receive the original error to map into their envelope. Transient commit errors are currently surfaced, not retried — retry policy belongs to the booking-implementation step.
+- **Connection failure reporting:** `connectDatabase()` uses a 5s server-selection timeout, verifies with a ping, and on failure closes the candidate client and throws a sanitized `Failed to connect to MongoDB (<error name>)…` message (the URI — which may embed a password — is never included; the original error is attached as `cause` for server-side logs only). At bootstrap the server logs this and continues degraded; `/api/health` then reports `503` disconnected rather than claiming health.
+- **Still requires a live replica-set test (NOT VERIFIED):** successful connect + ping; `200` healthy health body; transaction commit persistence and abort rollback against a real replica set; write-conflict/transient-error behavior under concurrency; Better Auth collection creation and session persistence; behavior when the database drops mid-operation. No live claim is made for any of these.
+
+### 18.4 Authentication verification checklist (Task 4)
+
+Review of `auth.config.ts`, `auth.routes.ts`, CORS in `app.ts`, `auth.service.ts`, `require-auth.ts`, `require-role.ts`, and `client/src/lib/auth-client.ts` against the official Better Auth Express/MongoDB guidance. No configuration defects remain open beyond the items marked pending:
+
+| Item | Status | Evidence / next step |
+|---|---|---|
+| Server instance (MongoDB adapter, secret, baseURL, trustedOrigins) | **PASS (config)** | Type-checks/builds; values come only from validated server env (Section 6) |
+| Express 5 handler mount | **PASS** | `/api/auth/*splat` via `toNodeHandler`, registered **before** `express.json()`; DB-down mode verified live (`503` JSON, route matched) |
+| CORS + trusted origins | **PASS (config)** | Single `CLIENT_URL` origin with credentials; trailing-slash normalization added (C-05) |
+| Client SDK configuration | **PASS (config)** | `createAuthClient` with normalized `NEXT_PUBLIC_API_URL`; type-checks. Sign-in UI/flow **NOT VERIFIED** (no DB, no UI by design) |
+| Session verification approach | **PASS (code)** | `auth.api.getSession` + `fromNodeHeaders` service behind `requireAuth`; live session **NOT VERIFIED** (needs MongoDB) |
+| Role guards | **PENDING (by design)** | `requireRole` is implemented but `req.userRole` is populated by the future users-module resolution — no protected routes exist yet to enforce against |
+| Secret handling | **PASS** | Server-env only, ≥32 chars enforced, example blanked (C-04), real env files ignored (Section 18.2) |
+| Production cookie/domain behavior | **PENDING CONFIRMATION (PD-02)** | Localhost dev (same-site ports) is sound; production SameSite/domain must be validated when domains exist |
+
+### 18.5 Known limitations carried forward
+
+- Healthy-path (`200`) health, real MongoDB connection, transactions, and DB-backed Better Auth flows remain **NOT VERIFIED** until a replica-set MongoDB is provisioned (PD-01) — degraded-mode behavior is the verified path on this machine.
+- No protected routes exist yet, so `requireAuth`/`requireRole` enforcement is code-complete but not exercised end-to-end.
+- Retry handling for transient transaction commit errors, production cookie/CORS domain validation, first-admin provisioning, and email-verification/MFA policy are all future-step decisions (Section 16), unchanged by this review.
+
+**Final-review statement:** corrections C-01…C-05 are implemented, tested (7/7), type-checked, linted, rebuilt, and re-verified live (malformed JSON `400`, health `503` degraded, client type-check pass). No Phase 04 work was started, no booking/payment features were implemented, no dependencies were added, no files were deleted, and nothing was committed or pushed by this review.
